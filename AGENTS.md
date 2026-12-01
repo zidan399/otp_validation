@@ -96,3 +96,13 @@ this service, which batches farm alerts and gives logins priority. That pacer's
 `WHATSAPP_MIN_GAP_MS` is **global** — it does not know how many numbers exist
 here — so with N channels configured it becomes the bottleneck unless it is
 lowered to roughly `WHATSAPP_CHANNEL_MIN_GAP_MS / N`.
+
+With `REDIS_URL` set, this service paces alerts itself (`src/services/alertQueue.js`):
+`/api/notify` answers 202 (queued), 400 (not on WhatsApp), 409 (skipped: number
+dead / capped / none) or 503 (Redis down), and one BullMQ line per number sends
+at that number's gap. Then the backend pacer gap should be 0. Rules: a farmer
+stays on their number; a dead number's farmers are skipped for
+`WHATSAPP_DEAD_WAIT_HOURS`, then moved in equal shares over
+`WHATSAPP_DEAD_MOVE_DAYS`; no rebalancing within 15 min of a farmer's last alert
+(digest parts stay in order). `GET /api/alerts` (admin) shows the lines and the
+delivery log. Logins never enter the lines.

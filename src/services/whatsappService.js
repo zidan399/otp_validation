@@ -2,6 +2,7 @@ const axios = require("axios");
 const config = require("../config");
 const { channelPool } = require("./channelPool");
 const { logger, maskPhone } = require("../helpers/logger");
+const { markNotOnWhatsApp, clearNotOnWhatsApp } = require("./recipientMarks");
 
 /**
  * Sends one WhatsApp message through the healthiest available number.
@@ -47,6 +48,7 @@ exports.sendWhatsAppMessage = async (phone, text, { purpose = "alert" } = {}) =>
 
     if (result.success) {
       channelPool.reportSuccess(channel);
+      clearNotOnWhatsApp(phone);
       logger.info(
         { channel: channel.name, phone: maskPhone(phone), purpose, attempt, messageId: result.messageId },
         `[WhatsApp] Sent via '${channel.name}'`,
@@ -61,6 +63,7 @@ exports.sendWhatsAppMessage = async (phone, text, { purpose = "alert" } = {}) =>
     if (recipientFault) {
       // The number isn't on WhatsApp — no other channel will do better.
       logger.warn({ phone: maskPhone(phone) }, "[WhatsApp] Recipient is not on WhatsApp");
+      markNotOnWhatsApp(phone);
       return { success: false, error: "NOT_ON_WHATSAPP", channel: channel.name };
     }
 
@@ -93,6 +96,8 @@ exports.sendWhatsAppMessage = async (phone, text, { purpose = "alert" } = {}) =>
 
 /** Reports which numbers are healthy — used by /api/channels and /health. */
 exports.channelStatus = () => channelPool.status();
+
+exports.dispatch = dispatch;
 
 /** Begins periodic connection probing of every channel. */
 exports.startChannelMonitor = () => channelPool.start();

@@ -11,7 +11,7 @@ module.exports = {
       instances: 1,
       exec_mode: "fork",
       // Time for the SIGTERM handler to flush channel assignments.
-      kill_timeout: 5000,
+      kill_timeout: 30000, // flush assignments + let each alert line finish its gap wait
       max_memory_restart: "300M",
     },
   ],

@@ -186,8 +186,30 @@ const config = {
   channelMinGapMs: num(env.WHATSAPP_CHANNEL_MIN_GAP_MS, DEFAULTS.channelMinGapMs),
   /** Random padding on top of the gap so a number's traffic isn't metronomic. */
   channelJitterMs: num(env.WHATSAPP_CHANNEL_JITTER_MS, DEFAULTS.channelJitterMs),
+  /**
+   * Gap and jitter for numbers reserved for login codes only. A code is a message
+   * the farmer asked for, so it can go faster than alerts; unset = same as alerts.
+   */
+  otpMinGapMs: num(env.WHATSAPP_OTP_MIN_GAP_MS, num(env.WHATSAPP_CHANNEL_MIN_GAP_MS, DEFAULTS.channelMinGapMs)),
+  otpJitterMs: num(env.WHATSAPP_OTP_JITTER_MS, num(env.WHATSAPP_CHANNEL_JITTER_MS, DEFAULTS.channelJitterMs)),
   /** Messages one number may send per day. 0 disables the cap. */
   channelDailyCap: num(env.WHATSAPP_CHANNEL_DAILY_CAP, DEFAULTS.channelDailyCap),
+  /** Daily cap for login-only numbers, kept apart so alerts can't use up logins. Unset = same as above. */
+  otpDailyCap: num(env.WHATSAPP_OTP_DAILY_CAP, num(env.WHATSAPP_CHANNEL_DAILY_CAP, DEFAULTS.channelDailyCap)),
+  /** Daily caps and "not on WhatsApp" marks reset at midnight in this zone. */
+  timezone: env.WHATSAPP_TIMEZONE || "Africa/Cairo",
+
+  /**
+   * Redis for the alert queues, daily counts and the delivery log. Unset = alerts
+   * are sent straight away inside the request, as before.
+   */
+  redisUrl: env.REDIS_URL || "",
+  /** An alert still waiting after this long is dropped — old weather news is useless. */
+  alertMaxAgeMs: num(env.WHATSAPP_ALERT_MAX_AGE_MS, 2 * 60 * 60 * 1000),
+  /** How long a dead number's farmers wait (alerts skipped) before they start moving. */
+  deadWaitMs: num(env.WHATSAPP_DEAD_WAIT_HOURS, 24) * 60 * 60 * 1000,
+  /** Days over which a dead number's farmers move to other numbers, an equal share each day. */
+  deadMoveDays: Math.max(1, num(env.WHATSAPP_DEAD_MOVE_DAYS, 2)),
   /** Consecutive gateway failures before a number is rested. */
   channelFailThreshold: num(env.WHATSAPP_CHANNEL_FAIL_THRESHOLD, DEFAULTS.channelFailThreshold),
   /** How long a rested number stays out of rotation. */

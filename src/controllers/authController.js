@@ -5,6 +5,7 @@ const { generateOTP, isSecureEqual } = require("../helpers/security");
 const { sendError } = require("../helpers/response");
 const { logger, maskPhone } = require("../helpers/logger");
 const { sendWhatsAppMessage } = require("../services/whatsappService");
+const alertQueue = require("../services/alertQueue");
 
 /**
  * OTP issuing and verification.
@@ -369,12 +370,31 @@ exports.sendNotification = async (req, res) => {
   const phone = sanitizePhone(decoded.phone);
   if (!phone) return sendError(res, 400, "Invalid phone format in token.");
 
+  if (alertQueue.enabled()) {
+    let queued;
+    try {
+      queued = await alertQueue.enqueueAlert(phone, message);
+    } catch (err) {
+      logger.error({ phone: maskPhone(phone), error: err.message }, "[OTP] Could not queue alert");
+      return sendError(res, 503, "Alert queue unavailable. Please try again shortly.");
+    }
+    if (queued.queued) return res.status(202).json({ success: true, queued: true, channel: queued.channel });
+    if (queued.reason === "NOT_ON_WHATSAPP") return sendError(res, 400, "The number is not on WhatsApp.");
+    // 4xx, not 5xx: the backend's circuit breaker counts 5xx, and skipped alerts
+    // tripping it would block every login for 15 minutes.
+    return sendError(res, 409, `Alert skipped: ${queued.reason}.`);
+  }
+
   const result = await sendWhatsAppMessage(phone, message, { purpose: "alert" });
 
   logger.info(
     { phone: maskPhone(phone), success: result.success, channel: result.channel, error: result.error },
     "[OTP] Notification",
   );
+
+  if (result.error === "NO_CHANNEL_AVAILABLE") {
+    return sendError(res, 409, "No sender available for this farmer's alerts; skipped.");
+  }
 
   return respondToSend(res, result);
 };

@@ -5,6 +5,8 @@ const { logger } = require("./src/helpers/logger");
 const authController = require("./src/controllers/authController.js");
 const channelController = require("./src/controllers/channelController.js");
 const { requireAdmin } = require("./src/helpers/adminAuth.js");
+const alertQueue = require("./src/services/alertQueue.js");
+const { closeRedis } = require("./src/services/redis.js");
 const {
   channelStatus,
   startChannelMonitor,
@@ -39,6 +41,7 @@ app.get("/health", (req, res) => {
       // Evolution has actually confirmed. They differ when the status endpoint
       // is unreachable but sending has not been proven broken.
       available: channels.available,
+      availableAlert: channels.availableAlert,
       connected: channels.connected,
     },
   });
@@ -54,6 +57,16 @@ app.post("/api/channels/adopt", requireAdmin, channelController.adopt);
 app.get("/api/channels/:name", requireAdmin, channelController.describe);
 app.post("/api/channels/:name/logout", requireAdmin, channelController.logout);
 app.delete("/api/channels/:name", requireAdmin, channelController.unlink);
+
+// Alert lines and the delivery log: what is waiting per number, today's outcomes.
+app.get("/api/alerts", requireAdmin, async (req, res) => {
+  try {
+    res.json(await alertQueue.alertSummary({ limit: Math.min(Number(req.query.limit) || 100, 1000) }));
+  } catch (error) {
+    logger.error({ error: error.message }, "[Alerts] Summary failed");
+    res.status(503).json({ success: false, message: "Alert queue unavailable." });
+  }
+});
 
 // --- memory store cleanup ---
 // Records are dropped once their code has expired AND any block has elapsed,
@@ -84,6 +97,7 @@ setInterval(() => {
 // Start probing each WhatsApp number's connection before accepting traffic, so
 // the first message doesn't get routed to a channel that is already logged out.
 startChannelMonitor();
+alertQueue.startAlertWorkers();
 
 // Express 5 hands listen errors (EADDRINUSE) to this callback instead of
 // throwing, so without the check a taken port logs "listening" and exits 0.
@@ -101,6 +115,11 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
   process.once(signal, () => {
     logger.info({ signal }, "Shutting down");
     stopChannelMonitor();
-    server.close(() => process.exit(0));
+    // Let the message being sent finish; the rest of each line waits in Redis.
+    server.close(async () => {
+      await alertQueue.stopAlertWorkers().catch(() => {});
+      await closeRedis().catch(() => {});
+      process.exit(0);
+    });
   });
 }

@@ -202,8 +202,8 @@ test("a busy assigned channel makes the message wait rather than switching sende
   assert.ok(Date.now() - startedAt >= 250, "it waited out the gap instead of switching");
 });
 
-test("a recipient is migrated when their own channel goes down", async () => {
-  const pool = loadPool({ WHATSAPP_CHANNELS: "a,b", WHATSAPP_CHANNEL_MIN_GAP_MS: "0" });
+test("a farmer's alerts are not moved when their number goes down", async () => {
+  const pool = loadPool({ WHATSAPP_CHANNELS: "a,b", WHATSAPP_CHANNEL_MIN_GAP_MS: "0", WHATSAPP_ACQUIRE_TIMEOUT_MS: "100" });
   const phone = "201777666555";
 
   const first = await pool.acquire({ purpose: "alert", phone });
@@ -213,13 +213,19 @@ test("a recipient is migrated when their own channel goes down", async () => {
   pool.byName(first.name).connected = false;
   pool.probeAll = async () => {};
 
-  const second = await pool.acquire({ purpose: "alert", phone });
-  assert.ok(second, "a login must not fail just because one number died");
-  assert.notEqual(second.name, first.name, "migrated to a working number");
+  // Skipped rather than sent from a number the farmer never heard from — that
+  // is how one ban spread to every number.
+  assert.equal(await pool.acquire({ purpose: "alert", phone }), null);
+  assert.equal(await pool.acquire({ purpose: "alert", phone, exclude: [first.name] }), null);
+  assert.equal(pool.assignments.get(phone), first.name, "still their number");
 
-  // And the migration sticks — they don't bounce back and forth.
-  const third = await pool.acquire({ purpose: "alert", phone });
-  assert.equal(third.name, second.name);
+  // Logins are not affected.
+  const otp = await pool.acquire({ purpose: "otp", phone });
+  assert.ok(otp && otp.name !== first.name, "a login must not fail just because one number died");
+
+  // Once it reconnects, alerts resume from the same number.
+  pool.byName(first.name).connected = true;
+  assert.equal((await pool.acquire({ purpose: "alert", phone })).name, first.name);
 });
 
 test("assignments survive a restart", async () => {
@@ -391,8 +397,8 @@ test("disconnected channels are skipped and return once reconnected", async () =
 test("retries land on a different channel than the one that just failed", async () => {
   const pool = loadPool({ WHATSAPP_CHANNELS: "a,b,c", WHATSAPP_CHANNEL_MIN_GAP_MS: "0" });
 
-  const first = await pool.acquire({ purpose: "alert", phone: "201111111111" });
-  const retry = await pool.acquire({ purpose: "alert", phone: "201111111111", exclude: [first.name] });
+  const first = await pool.acquire({ purpose: "otp", phone: "201111111111" });
+  const retry = await pool.acquire({ purpose: "otp", phone: "201111111111", exclude: [first.name] });
 
   assert.notEqual(retry.name, first.name);
 });
@@ -407,6 +413,23 @@ test("returns null rather than sending when every channel is down", async () => 
   pool.probeAll = async () => {};
 
   assert.equal(await pool.acquire({ purpose: "otp" }), null);
+});
+
+test("login-only numbers use their own, shorter gap", () => {
+  const pool = loadPool({
+    WHATSAPP_CHANNELS: "login,alerts",
+    WHATSAPP_OTP_CHANNELS: "login",
+    WHATSAPP_ALERT_CHANNELS: "alerts",
+    WHATSAPP_CHANNEL_MIN_GAP_MS: "15000",
+    WHATSAPP_OTP_MIN_GAP_MS: "3000",
+    WHATSAPP_OTP_JITTER_MS: "0",
+  });
+  const login = pool.byName("login");
+  const alerts = pool.byName("alerts");
+  login.lastSentAt = alerts.lastSentAt = 1000;
+
+  assert.equal(pool.readyAt(login), 4000);
+  assert.equal(pool.readyAt(alerts), 16000);
 });
 
 test("status reports every channel without leaking api keys", () => {

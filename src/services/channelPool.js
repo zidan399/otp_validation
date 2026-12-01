@@ -2,6 +2,8 @@ const axios = require("axios");
 const config = require("../config");
 const { logger, maskPhone } = require("../helpers/logger");
 const { ChannelAssignments } = require("./channelAssignments");
+const { redis } = require("./redis");
+const { today } = require("../helpers/day");
 
 /**
  * Picks which WhatsApp number sends each message.
@@ -33,8 +35,6 @@ const { ChannelAssignments } = require("./channelAssignments");
  * per-process. The backend holds a Redis-backed global pacer in front of us, so
  * cross-process ordering is handled upstream.
  */
-
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 class ChannelPool {
   constructor() {
@@ -75,6 +75,7 @@ class ChannelPool {
 
   /** Starts periodic connection probing. Safe to call once, at boot. */
   start() {
+    this.restoreSentToday().catch(() => {});
     if (this.probeTimer || !config.channelProbeMs) return;
 
     // Report what each configured name actually resolved to, so a typo or an
@@ -139,6 +140,10 @@ class ChannelPool {
     // other while other senders sat idle. Alerts keep their farmer's number.
     const sticky = config.stickySender && Boolean(phone) && purpose !== "otp";
 
+    // Re-probe at most once: a null from a farmer whose number is down would
+    // otherwise loop here forever while other numbers stay eligible.
+    let reprobed = false;
+
     for (;;) {
       const chosen = sticky
         ? this.assignedChannel(purpose, phone, exclude)
@@ -148,7 +153,8 @@ class ChannelPool {
         // Nothing usable: either every number is genuinely down, or a probe
         // marked one offline that has since recovered. Re-probe once before
         // giving up, so a reconnected number returns to service immediately.
-        if (exclude.length === 0 && this.hasUnhealthy(purpose)) {
+        if (!reprobed && exclude.length === 0 && this.hasUnhealthy(purpose)) {
+          reprobed = true;
           await this.probeAll();
           if (this.eligible(purpose).length > 0) continue;
         }
@@ -189,6 +195,7 @@ class ChannelPool {
     entry.lastSuccessAt = Date.now();
     entry.sentToday += 1;
     entry.totalSent += 1;
+    this.persistSentToday(entry);
     entry.failStreak = 0;
     entry.connected = true;
     entry.everConnected = true;
@@ -343,6 +350,8 @@ class ChannelPool {
       total: this.channels.length,
       /** Channels a message may currently be routed to. */
       available: this.eligible("otp").length,
+      /** Channels an alert may currently be routed to (the backend's alert door counts these). */
+      availableAlert: this.eligible("alert").length,
       /** Channels Evolution has confirmed as an open session. */
       connected: this.channels.filter((channel) => channel.connected === true).length,
       minGapMs: config.channelMinGapMs,
@@ -366,7 +375,7 @@ class ChannelPool {
           /** Farmers this number is responsible for. */
           recipients: counts[channel.name] || 0,
           sentToday: channel.sentToday,
-          dailyCap: config.channelDailyCap || null,
+          dailyCap: this.paceFor(channel).dailyCap || null,
           totalSent: channel.totalSent,
           totalFailed: channel.totalFailed,
           failStreak: channel.failStreak,
@@ -401,7 +410,8 @@ class ChannelPool {
     if (!channel.purposes.includes(purpose)) return false;
     if (channel.connected === false) return false;
     if (channel.cooldownUntil > Date.now()) return false;
-    if (config.channelDailyCap && channel.sentToday >= config.channelDailyCap) return false;
+    const { dailyCap } = this.paceFor(channel);
+    if (dailyCap && channel.sentToday >= dailyCap) return false;
     return true;
   }
 
@@ -412,10 +422,11 @@ class ChannelPool {
     );
   }
 
-  /** When this number may next send: its own gap, plus jitter. */
+  /** When this number may next send: its own gap, plus jitter (login-only numbers use the OTP gap). */
   readyAt(channel) {
-    const jitter = config.channelJitterMs ? Math.floor(Math.random() * config.channelJitterMs) : 0;
-    return channel.lastSentAt + config.channelMinGapMs + jitter;
+    const { gapMs, jitterMs } = this.paceFor(channel);
+    const jitter = jitterMs ? Math.floor(Math.random() * jitterMs) : 0;
+    return channel.lastSentAt + gapMs + jitter;
   }
 
   /**
@@ -427,7 +438,7 @@ class ChannelPool {
    * for one message — otherwise they would hear from two senders.
    */
   assignedChannel(purpose, phone, exclude) {
-    const key = assignmentKey(purpose, phone);
+    const key = this.assignmentKey(purpose, phone);
     const assigned = this.byName(this.assignments.get(key));
 
     if (assigned && !exclude.includes(assigned.name) && this.isUsable(assigned, purpose)) {
@@ -445,6 +456,12 @@ class ChannelPool {
       this.assignments.touch(key);
       return assigned;
     }
+
+    // A farmer's alerts never move to another number. Moving them is how one ban
+    // spread to every number: when a number died, its farmers' alerts went out
+    // from numbers they had never heard from, and WhatsApp banned those too.
+    // The alert still reaches them in the app and on Telegram.
+    if (assigned && purpose === "alert") return null;
 
     const candidates = this.eligible(purpose).filter((channel) => !exclude.includes(channel.name));
     if (candidates.length === 0) return null;
@@ -567,10 +584,55 @@ class ChannelPool {
 
   /** Resets a channel's daily counter when the calendar day turns over. */
   rollDay(channel) {
-    const today = currentDayStamp();
-    if (channel.dayStamp !== today) {
-      channel.dayStamp = today;
+    const day = today();
+    if (channel.dayStamp !== day) {
+      channel.dayStamp = day;
       channel.sentToday = 0;
+    }
+  }
+
+  /**
+   * Gap, jitter and daily cap for one number. Login-only numbers get their own:
+   * a login code is a message the farmer asked for, so it may go faster, and a
+   * separate cap stops a busy alert day from using up logins.
+   */
+  paceFor(channel) {
+    const loginOnly = channel.purposes.length === 1 && channel.purposes[0] === "otp";
+    return loginOnly
+      ? { gapMs: config.otpMinGapMs, jitterMs: config.otpJitterMs, dailyCap: config.otpDailyCap }
+      : { gapMs: config.channelMinGapMs, jitterMs: config.channelJitterMs, dailyCap: config.channelDailyCap };
+  }
+
+  /**
+   * Normally one number per farmer. When some number serves only one purpose the
+   * farmer needs one per purpose, so the key includes it. Read from the live
+   * channel list, so a number made single-purpose at runtime takes effect at once.
+   */
+  assignmentKey(purpose, phone) {
+    const reserved = this.channels.some((channel) => channel.purposes.length === 1);
+    return reserved ? `${purpose}|${phone}` : String(phone);
+  }
+
+  /** Today's per-number counts live in Redis too, so a restart can't reset a daily cap. */
+  persistSentToday(channel) {
+    const client = redis();
+    if (!client) return;
+    const key = `otp:sent:${channel.dayStamp}`;
+    client
+      .multi()
+      .hincrby(key, channel.name, 1)
+      .expire(key, 3 * 24 * 60 * 60)
+      .exec()
+      .catch(() => {});
+  }
+
+  async restoreSentToday() {
+    const client = redis();
+    if (!client) return;
+    const counts = await client.hgetall(`otp:sent:${today()}`);
+    for (const channel of this.channels) {
+      this.rollDay(channel);
+      channel.sentToday = Math.max(channel.sentToday, Number(counts[channel.name] || 0));
     }
   }
 }
@@ -588,7 +650,7 @@ function freshChannel(channel) {
     /** Distinct from lastSentAt, which also moves on reservation and failure. */
     lastSuccessAt: 0,
     sentToday: 0,
-    dayStamp: currentDayStamp(),
+    dayStamp: today(),
     failStreak: 0,
     cooldownUntil: 0,
     /** null until the first probe; false only when Evolution says it's not open. */
@@ -605,18 +667,6 @@ function freshChannel(channel) {
   };
 }
 
-/**
- * Normally one number per farmer, full stop. When channels are reserved by
- * purpose the farmer necessarily needs one per purpose, so the key includes it —
- * still stable, just two numbers instead of one.
- */
-function assignmentKey(purpose, phone) {
-  return config.purposeReservations ? `${purpose}|${phone}` : String(phone);
-}
-
-function currentDayStamp() {
-  return Math.floor(Date.now() / DAY_MS);
-}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
