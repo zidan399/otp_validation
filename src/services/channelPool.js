@@ -2,7 +2,7 @@ const axios = require("axios");
 const config = require("../config");
 const { logger, maskPhone } = require("../helpers/logger");
 const { ChannelAssignments } = require("./channelAssignments");
-const { redis } = require("./redis");
+const { redis, redisReady } = require("./redis");
 const { today } = require("../helpers/day");
 
 /**
@@ -629,6 +629,7 @@ class ChannelPool {
   async restoreSentToday() {
     const client = redis();
     if (!client) return;
+    await redisReady();
     const counts = await client.hgetall(`otp:sent:${today()}`);
     for (const channel of this.channels) {
       this.rollDay(channel);

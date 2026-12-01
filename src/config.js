@@ -206,6 +206,18 @@ const config = {
   redisUrl: env.REDIS_URL || "",
   /** An alert still waiting after this long is dropped — old weather news is useless. */
   alertMaxAgeMs: num(env.WHATSAPP_ALERT_MAX_AGE_MS, 2 * 60 * 60 * 1000),
+  /**
+   * After a batch of alerts (a random size between MIN and MAX), a number stops
+   * for a random pause, so its traffic comes in bursts with breaks like a person's,
+   * not one message every N seconds. Pause max 0 turns it off.
+   */
+  alertBatchMin: Math.max(1, num(env.WHATSAPP_ALERT_BATCH_MIN, 8)),
+  alertBatchMax: Math.max(1, num(env.WHATSAPP_ALERT_BATCH_MAX, 12)),
+  alertPauseMinMs: num(env.WHATSAPP_ALERT_PAUSE_MIN_MS, 60 * 1000),
+  alertPauseMaxMs: num(env.WHATSAPP_ALERT_PAUSE_MAX_MS, 3 * 60 * 1000),
+  /** "Typing…" shown to the farmer before each alert, a random time in this range. */
+  alertTypingMinMs: num(env.WHATSAPP_ALERT_TYPING_MIN_MS, 2000),
+  alertTypingMaxMs: num(env.WHATSAPP_ALERT_TYPING_MAX_MS, 5000),
   /** How long a dead number's farmers wait (alerts skipped) before they start moving. */
   deadWaitMs: num(env.WHATSAPP_DEAD_WAIT_HOURS, 24) * 60 * 60 * 1000,
   /** Days over which a dead number's farmers move to other numbers, an equal share each day. */

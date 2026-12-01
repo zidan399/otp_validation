@@ -1,10 +1,10 @@
 const { Queue, Worker } = require("bullmq");
 const config = require("../config");
-const { redis } = require("./redis");
+const { redis, workerConnection } = require("./redis");
 const { channelPool } = require("./channelPool");
 const { dispatch } = require("./whatsappService");
 const marks = require("./recipientMarks");
-const { today } = require("../helpers/day");
+const { recordDelivery, readDeliveries } = require("./deliveryLog");
 const { logger, maskPhone } = require("../helpers/logger");
 
 /**
@@ -28,12 +28,10 @@ const { logger, maskPhone } = require("../helpers/logger");
  *  - A number over its daily cap, or resting after failures, skips its alerts.
  *  - Numbers not on WhatsApp are skipped until midnight (recipientMarks).
  *  - An alert waiting longer than WHATSAPP_ALERT_MAX_AGE_MS is dropped.
- *  - Every outcome goes into the delivery log (GET /api/alerts).
+ *  - Every outcome goes into the delivery log (deliveryLog.js, GET /api/alerts).
  */
 
 const PREFIX = "otp";
-const LOG_KEY = "otp:alert-log";
-const LOG_SIZE = 5000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const queues = new Map();
@@ -51,6 +49,8 @@ const RECENT_MS = 15 * 60 * 1000;
  * { queued: false, reason } when it was skipped up front.
  */
 async function enqueueAlert(phone, text) {
+  // BullMQ waits for a connection instead of failing; the backend must get a 503 now.
+  if (redis().status !== "ready") throw new Error(`Redis is not ready (${redis().status})`);
   if (await marks.isNotOnWhatsApp(phone)) {
     await record(phone, null, "SKIPPED_NOT_ON_WHATSAPP");
     return { queued: false, reason: "NOT_ON_WHATSAPP" };
@@ -166,7 +166,9 @@ async function forgetDeath(channelName) {
 
 function queueFor(channelName) {
   if (!queues.has(channelName)) {
-    queues.set(channelName, new Queue(queueName(channelName), { connection: redis(), prefix: PREFIX }));
+    const queue = new Queue(queueName(channelName), { connection: redis(), prefix: PREFIX });
+    queue.on("error", (error) => logger.error({ channel: channelName, error: error.message }, "[Alerts] Queue error"));
+    queues.set(channelName, queue);
   }
   ensureWorker(channelName);
   return queues.get(channelName);
@@ -176,7 +178,7 @@ function queueFor(channelName) {
 function ensureWorker(channelName) {
   if (workers.has(channelName)) return;
   const worker = new Worker(queueName(channelName), (job) => sendQueuedAlert(channelName, job), {
-    connection: redis(),
+    connection: workerConnection(),
     prefix: PREFIX,
     concurrency: 1,
     // Waiting out the gap plus one send stays well under this; BullMQ renews it anyway.
@@ -201,12 +203,16 @@ async function sendQueuedAlert(channelName, job) {
     return record(phone, channelName, capped ? "SKIPPED_DAILY_CAP" : "SKIPPED_SENDER_DOWN");
   }
 
-  const waitMs = channelPool.readyAt(channel) - Date.now();
+  const batch = batchFor(channelName);
+  const waitMs = Math.max(channelPool.readyAt(channel), batch.pauseUntil) - Date.now();
   if (waitMs > 0) await sleep(waitMs);
   channel.lastSentAt = Date.now();
   channel.busyUntil = Date.now() + config.requestTimeoutMs;
 
-  const result = await dispatch(channel, phone, text);
+  // Leave the send itself at least 5s inside the request timeout.
+  const typingMs = Math.min(between(config.alertTypingMinMs, config.alertTypingMaxMs), config.requestTimeoutMs - 5000);
+  const result = await dispatch(channel, phone, text, undefined, Math.max(0, typingMs));
+  countInBatch(channelName, batch);
 
   if (result.success) {
     channelPool.reportSuccess(channel);
@@ -218,52 +224,58 @@ async function sendQueuedAlert(channelName, job) {
   channelPool.reportFailure(channel, { reason: result.error, recipientFault: notOnWhatsApp });
   if (notOnWhatsApp) {
     await marks.markNotOnWhatsApp(phone);
-    return record(phone, channelName, "SKIPPED_NOT_ON_WHATSAPP");
+    return record(phone, channelName, "NOT_ON_WHATSAPP");
   }
   // Never retried on another number: the farmer would hear from a stranger, and a
   // timed-out alert may already have been delivered.
   return record(phone, channelName, `FAILED_${result.error}`);
 }
 
+// --- bursts and breaks -------------------------------------------------------
+
+// ponytail: kept in memory, so a restart starts a fresh batch; harmless, it only
+// means one batch may run a little longer than planned.
+const batches = new Map();
+
+function newBatch(pauseUntil = 0) {
+  return { size: between(config.alertBatchMin, Math.max(config.alertBatchMin, config.alertBatchMax)), sent: 0, pauseUntil };
+}
+
+function batchFor(channelName) {
+  if (!batches.has(channelName)) batches.set(channelName, newBatch());
+  return batches.get(channelName);
+}
+
+/** One more message out on this number; a full batch starts a random break. */
+function countInBatch(channelName, batch) {
+  batch.sent += 1;
+  if (batch.sent < batch.size || !config.alertPauseMaxMs) return;
+  const pauseMs = between(config.alertPauseMinMs, Math.max(config.alertPauseMinMs, config.alertPauseMaxMs));
+  batches.set(channelName, newBatch(Date.now() + pauseMs));
+  logger.info({ channel: channelName, sent: batch.sent, pauseMs }, "[Alerts] Batch done, taking a break");
+}
+
+/** Random whole number in [min, max]. */
+function between(min, max) {
+  return min + Math.floor(Math.random() * (max - min + 1));
+}
+
 // --- the notebook ------------------------------------------------------------
 
-/** One line per alert outcome, plus today's totals per outcome. */
-async function record(phone, channelName, result) {
-  logger.info({ phone: maskPhone(phone), channel: channelName, result }, `[Alerts] ${result}`);
-  const totalsKey = `otp:alert-results:${today()}`;
-  try {
-    await redis()
-      .multi()
-      .lpush(LOG_KEY, JSON.stringify({ at: new Date().toISOString(), phone: maskPhone(phone), channel: channelName, result }))
-      .ltrim(LOG_KEY, 0, LOG_SIZE - 1)
-      .hincrby(totalsKey, result, 1)
-      .expire(totalsKey, 30 * 24 * 60 * 60)
-      .exec();
-  } catch (error) {
-    logger.warn({ error: error.message }, "[Alerts] Could not write the delivery log");
-  }
-  return result;
+function record(phone, channelName, result) {
+  return recordDelivery({ phone, channel: channelName, result, purpose: "alert" });
 }
 
 /** What GET /api/alerts shows: lines per number, today's totals, latest outcomes. */
-async function alertSummary({ limit = 100 } = {}) {
-  if (!enabled()) return { enabled: false };
-  const lines = {};
+async function alertSummary({ limit = 100, problems = false } = {}) {
+  if (!enabled()) return { enabled: false, waiting: {}, today: {}, recent: [] };
+  const waiting = {};
   for (const channel of channelPool.channels) {
     if (!channel.purposes.includes("alert")) continue;
     const counts = await queueFor(channel.name).getJobCounts("waiting", "active", "delayed");
-    lines[channel.name] = counts.waiting + counts.active + counts.delayed;
+    waiting[channel.name] = counts.waiting + counts.active + counts.delayed;
   }
-  const [todayTotals, recent] = await Promise.all([
-    redis().hgetall(`otp:alert-results:${today()}`),
-    redis().lrange(LOG_KEY, 0, Math.max(0, limit - 1)),
-  ]);
-  return {
-    enabled: true,
-    waiting: lines,
-    today: Object.fromEntries(Object.entries(todayTotals).map(([k, v]) => [k, Number(v)])),
-    recent: recent.map((line) => JSON.parse(line)),
-  };
+  return { enabled: true, waiting, ...(await readDeliveries({ limit, problems })) };
 }
 
 // --- lifecycle ---------------------------------------------------------------
@@ -284,6 +296,7 @@ async function stopAlertWorkers() {
   await Promise.all([...queues.values()].map((queue) => queue.close()));
   workers.clear();
   queues.clear();
+  batches.clear();
 }
 
 function sleep(ms) {

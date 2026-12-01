@@ -3,6 +3,7 @@ const config = require("../config");
 const { channelPool } = require("./channelPool");
 const { logger, maskPhone } = require("../helpers/logger");
 const { markNotOnWhatsApp, clearNotOnWhatsApp } = require("./recipientMarks");
+const { recordDelivery, resultOf } = require("./deliveryLog");
 
 /**
  * Sends one WhatsApp message through the healthiest available number.
@@ -17,6 +18,13 @@ const { markNotOnWhatsApp, clearNotOnWhatsApp } = require("./recipientMarks");
  * 'NO_CHANNEL_AVAILABLE' (every number is down or busy) or 'GATEWAY_ERROR'.
  */
 exports.sendWhatsAppMessage = async (phone, text, { purpose = "alert" } = {}) => {
+  const result = await sendWithRetries(phone, text, purpose);
+  // Not awaited: a login must never wait on the delivery log.
+  recordDelivery({ phone, channel: result.channel || null, result: resultOf(result), purpose }).catch(() => {});
+  return result;
+};
+
+async function sendWithRetries(phone, text, purpose) {
   const attemptLimit = Math.max(1, Math.min(config.maxSendAttempts, config.channels.length));
   const deadline = Date.now() + config.sendDeadlineMs;
   const tried = [];
@@ -92,7 +100,7 @@ exports.sendWhatsAppMessage = async (phone, text, { purpose = "alert" } = {}) =>
   }
 
   return { success: false, error: lastError };
-};
+}
 
 /** Reports which numbers are healthy — used by /api/channels and /health. */
 exports.channelStatus = () => channelPool.status();
@@ -106,10 +114,13 @@ exports.startChannelMonitor = () => channelPool.start();
 exports.stopChannelMonitor = () => channelPool.stop();
 
 /** One HTTP call to one Evolution instance. */
-async function dispatch(channel, phone, text, timeoutMs = config.requestTimeoutMs) {
+async function dispatch(channel, phone, text, timeoutMs = config.requestTimeoutMs, typingMs = 1200) {
   const payload = {
     number: phone,
-    options: { delay: 1200, presence: "composing" },
+    // Evolution v2 reads `delay` at the top level and shows "typing…" for that long;
+    // v1 read it from `options`. Sent in both places so either version types.
+    delay: typingMs,
+    options: { delay: typingMs, presence: "composing" },
     text,
     // No link card: every Nojo message ends with a nojo.ai link, and WhatsApp
     // drew the site's whole logo above the text as a huge preview.

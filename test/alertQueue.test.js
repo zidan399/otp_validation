@@ -69,16 +69,20 @@ async function load(env = {}) {
     WHATSAPP_ALERT_MAX_AGE_MS: "7200000",
     WHATSAPP_DEAD_WAIT_HOURS: "24",
     WHATSAPP_DEAD_MOVE_DAYS: "2",
+    WHATSAPP_ALERT_PAUSE_MAX_MS: "0",
+    WHATSAPP_ALERT_TYPING_MIN_MS: "0",
+    WHATSAPP_ALERT_TYPING_MAX_MS: "0",
     REDIS_URL: redisUrl,
     ...env,
   });
-  const { redis } = require("../src/services/redis");
+  const { redis, redisReady } = require("../src/services/redis");
+  await redisReady();
   await redis().flushall();
   const axios = require("axios");
   const sent = [];
   axios.post = async (url, payload) => {
     const channel = url.split("/").pop();
-    sent.push({ channel, phone: payload.number, text: payload.text, at: Date.now() });
+    sent.push({ channel, phone: payload.number, text: payload.text, delay: payload.delay, at: Date.now() });
     if (payload.number.startsWith("999")) {
       const err = new Error("bad");
       err.response = { status: 400, data: { response: { message: [{ exists: false }] } } };
@@ -131,7 +135,7 @@ test("not on WhatsApp: marked, next alert skipped up front, a success clears it"
 test("an alert older than the max age is dropped", { skip }, async () => {
   const { q, sent, redis, close } = await load({ WHATSAPP_ALERT_MAX_AGE_MS: "1" });
   await q.enqueueAlert("201000000002", "late");
-  await until(async () => (await redis.hget(`otp:alert-results:${require("../src/helpers/day").today()}`, "DROPPED_TOO_OLD")) === "1");
+  await until(async () => (await redis.hget(`otp:alert-results:${require("../src/helpers/day").today()}`, "alert|DROPPED_TOO_OLD")) === "1");
   assert.equal(sent.length, 0);
   await close();
 });
@@ -208,4 +212,54 @@ test("the daily count survives a restart", { skip }, async () => {
   await channelPool.restoreSentToday();
   assert.equal(channelPool.byName(name).sentToday, 1);
   await require("../src/services/redis").closeRedis();
+});
+
+test("logins and alerts land in one delivery log, with the full phone", { skip }, async () => {
+  const { q, close } = await load();
+  const { sendWhatsAppMessage } = require("../src/services/whatsappService");
+  await sendWhatsAppMessage("999000000009", "code", { purpose: "otp" });
+  await sendWhatsAppMessage("201000000009", "code", { purpose: "otp" });
+  await until(async () => (await q.alertSummary()).recent.length === 2);
+
+  const all = await q.alertSummary();
+  assert.equal(all.today.otp.NOT_ON_WHATSAPP, 1);
+  assert.equal(all.today.otp.SENT, 1);
+  const problems = await q.alertSummary({ problems: true });
+  assert.deepEqual(
+    problems.recent.map((e) => [e.phone, e.purpose, e.result]),
+    [["999000000009", "otp", "NOT_ON_WHATSAPP"]],
+  );
+  await close();
+});
+
+test("Redis down: queuing an alert fails fast instead of hanging", { skip }, async () => {
+  for (const key of Object.keys(require.cache)) {
+    if (key.includes("renile_evolution_otp/src")) delete require.cache[key];
+  }
+  process.env.REDIS_URL = `redis://127.0.0.1:${await freePort()}`;
+  const q = require("../src/services/alertQueue");
+  const started = Date.now();
+  await assert.rejects(q.enqueueAlert("201000000010", "x"));
+  assert.ok(Date.now() - started < 2000);
+  await q.stopAlertWorkers();
+  await require("../src/services/redis").closeRedis();
+});
+
+test("after a batch the number takes a break, and each alert shows typing first", { skip }, async () => {
+  const { q, sent, close } = await load({
+    WHATSAPP_ALERT_BATCH_MIN: "2",
+    WHATSAPP_ALERT_BATCH_MAX: "2",
+    WHATSAPP_ALERT_PAUSE_MIN_MS: "400",
+    WHATSAPP_ALERT_PAUSE_MAX_MS: "400",
+    WHATSAPP_ALERT_TYPING_MIN_MS: "30",
+    WHATSAPP_ALERT_TYPING_MAX_MS: "60",
+  });
+  for (const part of ["1", "2", "3", "4"]) await q.enqueueAlert("201000000011", part);
+  await until(() => sent.length === 4);
+  const gaps = sent.slice(1).map((s, i) => s.at - sent[i].at);
+  assert.ok(gaps[0] < 400, `no break inside a batch (${gaps[0]}ms)`);
+  assert.ok(gaps[1] >= 400, `break after the batch (${gaps[1]}ms)`);
+  assert.ok(gaps[2] < 400, `next batch runs at the normal gap (${gaps[2]}ms)`);
+  assert.ok(sent.every((s) => s.delay >= 30 && s.delay <= 60));
+  await close();
 });

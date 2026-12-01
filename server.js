@@ -61,7 +61,12 @@ app.delete("/api/channels/:name", requireAdmin, channelController.unlink);
 // Alert lines and the delivery log: what is waiting per number, today's outcomes.
 app.get("/api/alerts", requireAdmin, async (req, res) => {
   try {
-    res.json(await alertQueue.alertSummary({ limit: Math.min(Number(req.query.limit) || 100, 1000) }));
+    res.json(
+      await alertQueue.alertSummary({
+        limit: Math.min(Number(req.query.limit) || 100, 1000),
+        problems: req.query.problems === "true",
+      }),
+    );
   } catch (error) {
     logger.error({ error: error.message }, "[Alerts] Summary failed");
     res.status(503).json({ success: false, message: "Alert queue unavailable." });
