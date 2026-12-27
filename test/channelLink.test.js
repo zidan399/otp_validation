@@ -282,3 +282,15 @@ test("linking a previously removed env name un-suppresses it", async () => {
     assert.ok(pool.byName("base"), "it must be back in rotation");
   });
 });
+
+test("relinking as 'both' replaces an earlier login-only choice, in memory and on disk", async () => {
+  await withStub({ state: "close" }, async (linker, _calls, pool) => {
+    await linker.link({ name: "ReNile_9", phone: "201026217283", purposes: ["otp"] });
+    assert.deepEqual(pool.byName("ReNile_9").purposes, ["otp"]);
+
+    await linker.link({ name: "ReNile_9", phone: "201026217283", purposes: null });
+    assert.deepEqual(pool.byName("ReNile_9").purposes, ["otp", "alert"]);
+    const saved = require("../src/config").channelRegistry.list().find((entry) => entry.name === "ReNile_9");
+    assert.deepEqual(saved.purposes, ["otp", "alert"], "the registry must not keep the old login-only choice");
+  });
+});

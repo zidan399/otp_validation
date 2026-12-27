@@ -60,8 +60,8 @@ function list(value) {
  *  3. INSTANCE_NAME — the original single-channel setup, still works untouched.
  *
  * On top of whichever of those is used, channels linked at runtime through the
- * admin API are unioned in from the registry file. Env wins on a name collision,
- * so .env stays the place to pin a channel's URL, key or purposes.
+ * admin API are unioned in from the registry file. On a name collision env
+ * keeps the URL and key, and purposes chosen in the panel win over env's.
  */
 function buildChannels(env, registryEntries = [], isSuppressed = () => false) {
   const sharedUrl = (env.EVOLUTION_URL || "").replace(/\/+$/, "");
@@ -71,12 +71,25 @@ function buildChannels(env, registryEntries = [], isSuppressed = () => false) {
     normalizeChannel(entry, index, sharedUrl, sharedKey),
   );
 
+  const panelPurposes = new Map(
+    registryEntries.filter((entry) => Array.isArray(entry?.purposes) && entry.purposes.length > 0).map((entry) => [entry.name, entry.purposes]),
+  );
+
+  // The env sets a number's first purposes; once it is set in the admin panel, the
+  // panel's choice wins, restarts included. Otherwise every restart would undo a
+  // "login only" / "alerts only" made in the panel.
   const withRegistry = (envChannels) => {
     // Env-declared names the operator removed from the panel are dropped here.
     // Without this, removing one could only be cosmetic: it would reappear on the
     // next restart, and names that no longer exist in Evolution could never be
     // cleaned up from anywhere but the .env file itself.
-    const kept = envChannels.filter((channel) => !isSuppressed(channel.name));
+    const kept = envChannels
+      .filter((channel) => !isSuppressed(channel.name))
+      .map((channel) =>
+        panelPurposes.has(channel.name)
+          ? { ...channel, purposes: panelPurposes.get(channel.name) }
+          : channel,
+      );
     const declared = new Set(kept.map((channel) => channel.name));
     return [...kept, ...fromRegistry.filter((channel) => !declared.has(channel.name))];
   };

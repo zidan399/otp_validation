@@ -210,8 +210,11 @@ async function link({ name, phone, purposes, force = false }) {
 
 /** Persists a channel and brings it into rotation immediately. */
 function register({ name, phone, purposes }) {
-  const entry = { name, phone, addedAt: Date.now() };
-  if (Array.isArray(purposes) && purposes.length > 0) entry.purposes = purposes;
+  // Always written out, "both" included: the registry merges on update, so leaving
+  // it off would keep an earlier "login only" and bring it back on the next restart.
+  const chosen = Array.isArray(purposes) && purposes.length > 0 ? purposes : ["otp", "alert"];
+  const entry = { name, purposes: chosen, addedAt: Date.now() };
+  if (phone) entry.phone = phone;
 
   // Linking a name that was previously removed must undo the suppression, or the
   // link would appear to succeed and then be filtered straight back out at boot.
@@ -221,7 +224,7 @@ function register({ name, phone, purposes }) {
     name,
     url: config.evolutionUrl,
     apiKey: config.evolutionApiKey,
-    purposes: entry.purposes || ["otp", "alert"],
+    purposes: chosen,
   });
 }
 

@@ -71,7 +71,7 @@ test("a channel added at runtime is picked up on the next boot", () => {
   assert.ok(names.includes("base"), "the env-declared channel must survive too");
 });
 
-test("env wins over the registry for the same name, so .env stays authoritative", () => {
+test("the panel's purposes win over the env reservation lists for the same name", () => {
   const registryFile = path.join(tempDir, `conflict-${Math.floor(Math.random() * 1e9)}.json`);
   fs.writeFileSync(
     registryFile,
@@ -86,7 +86,19 @@ test("env wins over the registry for the same name, so .env stays authoritative"
 
   const matching = env.config.channels.filter((channel) => channel.name === "n1");
   assert.equal(matching.length, 1, "the channel must not be duplicated");
-  assert.deepEqual(matching[0].purposes, ["otp"], "env reservation must win over the registry entry");
+  assert.deepEqual(matching[0].purposes, ["alert"], "the panel's choice must survive a restart");
+});
+
+test("panel purposes survive a restart when WHATSAPP_CHANNELS lists every name", () => {
+  const registryFile = path.join(tempDir, `panel-purpose-${Math.floor(Math.random() * 1e9)}.json`);
+  fs.writeFileSync(
+    registryFile,
+    JSON.stringify({ version: 1, channels: [{ name: "n1", purposes: ["otp"] }, { name: "n2", purposes: ["alert"] }] }),
+  );
+
+  const env = freshEnv({ WHATSAPP_REGISTRY_FILE: registryFile, WHATSAPP_CHANNELS: "n1,n2,n3" });
+  const purposes = Object.fromEntries(env.config.channels.map((channel) => [channel.name, channel.purposes]));
+  assert.deepEqual(purposes, { n1: ["otp"], n2: ["alert"], n3: ["otp", "alert"] });
 });
 
 test("registry channels alone are a valid configuration", () => {
