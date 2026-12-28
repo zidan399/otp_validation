@@ -69,6 +69,16 @@ This guarantees an alert flood can't delay a login, but it necessarily gives a
 farmer two senders, so the assignment key includes the purpose
 (`config.purposeReservations`). The service warns at boot when both are in play.
 
+## Official number (Meta Cloud API)
+
+`META_WA_ENABLED=true` sends **login codes** from the official WhatsApp number as
+an approved AUTHENTICATION template (`src/services/metaService.js`, called from
+`sendCode` in `authController.js`). Any Meta failure falls back to the Evolution
+numbers with the plain text (`META_FALLBACK_TO_EVOLUTION`). Alerts, block notices
+and `/api/notify` stay on Evolution: Meta allows free text only within 24 h of
+the farmer's last message, so those would need their own templates. With Meta on,
+no Evolution number is required to boot. Variables are in `.env.example`.
+
 ## Key constraints
 
 - **In-memory store** — OTPs and blocks reset on restart, and two copies of this

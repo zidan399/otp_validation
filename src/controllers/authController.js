@@ -6,6 +6,8 @@ const { sendError } = require("../helpers/response");
 const { logger, maskPhone } = require("../helpers/logger");
 const { sendWhatsAppMessage } = require("../services/whatsappService");
 const alertQueue = require("../services/alertQueue");
+const { sendOtpTemplate } = require("../services/metaService");
+const { recordDelivery, resultOf } = require("../services/deliveryLog");
 
 /**
  * OTP issuing and verification.
@@ -25,6 +27,23 @@ const FALLBACKS = {
 };
 
 // --- helpers -----------------------------------------------------------------
+
+/**
+ * Sends a login code. With Meta on, the official number sends it as the
+ * approved template; any Meta failure falls back to the Evolution numbers with
+ * the plain text (unless META_FALLBACK_TO_EVOLUTION is off or none exist), so a
+ * Meta outage or an expired token never stops logins.
+ */
+async function sendCode(phone, otp, lang, text, options) {
+  if (config.meta.enabled) {
+    const result = await sendOtpTemplate(phone, otp, lang);
+    recordDelivery({ phone, channel: "meta", result: resultOf(result), purpose: "otp" }).catch(() => {});
+    if (result.success) return { ...result, channel: "meta" };
+    if (!config.meta.fallbackToEvolution || config.channels.length === 0) return { ...result, channel: "meta" };
+    logger.warn({ phone: maskPhone(phone), error: result.error }, "[OTP] Meta failed — sending the code from Evolution");
+  }
+  return sendWhatsAppMessage(phone, text, options);
+}
 
 /** Verifies the backend's service-to-service token and returns its claims. */
 function decodeToken(token, context) {
@@ -201,8 +220,10 @@ exports.requestOtp = async (req, res) => {
   };
   const body = Object.hasOwn(codeLine, lang) ? codeLine[lang] : `${codeLine.en}\n${codeLine.ar}`;
   const signature = messageHeader === "ReNile" ? "ReNile" : `${messageHeader} by ReNile`;
-  const sendResult = await sendWhatsAppMessage(
+  const sendResult = await sendCode(
     phone,
+    otp,
+    lang,
     // The code alone on the first line. WhatsApp aligns the whole message by
     // its language, so in Arabic every line sits on the right; a left-to-right
     // mark was tried and ignored.
@@ -331,6 +352,8 @@ exports.verifyOtp = async (req, res) => {
 
   return sendError(res, 400, "Invalid code.");
 };
+
+exports._sendCode = sendCode; // tests
 
 exports.notifyBlock = async (req, res) => {
   const { token, durationMinutes, reason } = req.body;

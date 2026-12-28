@@ -31,7 +31,8 @@ app.post("/api/notify", authController.sendNotification);
  */
 app.get("/health", (req, res) => {
   const channels = channelStatus();
-  const healthy = channels.available > 0;
+  // Meta needs no session to be "up", so it alone keeps logins healthy.
+  const healthy = channels.available > 0 || config.meta.enabled;
   res.status(healthy ? 200 : 503).json({
     status: healthy ? "ok" : "degraded",
     uptimeSeconds: Math.round(process.uptime()),
@@ -44,6 +45,7 @@ app.get("/health", (req, res) => {
       availableAlert: channels.availableAlert,
       connected: channels.connected,
     },
+    metaOtp: config.meta.enabled,
   });
 });
 

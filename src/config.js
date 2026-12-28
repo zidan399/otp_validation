@@ -146,6 +146,10 @@ function buildChannels(env, registryEntries = [], isSuppressed = () => false) {
   // that is a perfectly valid setup and must not stop the service from booting.
   if (fromRegistry.length > 0) return fromRegistry;
 
+  // Login codes can go out through Meta alone (see config.meta); then having no
+  // Evolution number is valid — only alerts and block notices have no sender.
+  if (metaConfig(env).enabled) return [];
+
   throw new Error("No WhatsApp channel configured — set WHATSAPP_CHANNELS or INSTANCE_NAME.");
 }
 
@@ -175,6 +179,32 @@ function normalizeChannel(entry, index, sharedUrl, sharedKey) {
   return { name, url, apiKey, purposes };
 }
 
+/**
+ * Official WhatsApp Cloud API (Meta) for login codes. Off unless META_WA_ENABLED
+ * is on AND the token, phone number id and template name are all set — a half
+ * filled config stops the boot instead of failing on the first login.
+ */
+function metaConfig(env) {
+  const wanted = bool(env.META_WA_ENABLED, false);
+  const meta = {
+    graphVersion: env.META_GRAPH_VERSION || "v23.0",
+    phoneNumberId: env.META_PHONE_NUMBER_ID || "",
+    accessToken: env.META_ACCESS_TOKEN || "",
+    templateName: env.META_OTP_TEMPLATE || "",
+    /** Languages the template was approved in, e.g. "ar,en,tr". */
+    templateLangs: list(env.META_OTP_TEMPLATE_LANGS || "ar,en"),
+    /** Used when the farmer's language has no approved translation. */
+    defaultLang: env.META_OTP_DEFAULT_LANG || "ar",
+    /** On a Meta failure, send the code from the Evolution numbers instead. */
+    fallbackToEvolution: bool(env.META_FALLBACK_TO_EVOLUTION, true),
+  };
+  if (wanted) {
+    const missing = ["META_PHONE_NUMBER_ID", "META_ACCESS_TOKEN", "META_OTP_TEMPLATE"].filter((key) => !env[key]);
+    if (missing.length) throw new Error(`META_WA_ENABLED is on but ${missing.join(", ")} is not set.`);
+  }
+  return { ...meta, enabled: wanted };
+}
+
 const env = process.env;
 
 /**
@@ -193,6 +223,7 @@ const config = {
   evolutionApiKey: env.API_KEY,
 
   channelRegistry,
+  meta: metaConfig(env),
   channels: buildChannels(env, channelRegistry.list(), (name) => channelRegistry.isSuppressed(name)),
 
   /** Minimum quiet time on ONE number between two of its own messages. */
