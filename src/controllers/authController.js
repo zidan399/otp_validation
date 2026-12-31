@@ -380,6 +380,13 @@ exports.notifyBlock = async (req, res) => {
     "[OTP] Block notification",
   );
 
+  // No Evolution number left (the official Meta number sends login codes only):
+  // a skip, not an outage. A 5xx here feeds the backend's circuit breaker,
+  // which would stop every login for 15 minutes over a notice nobody waits on.
+  if (result.error === "NO_CHANNEL_AVAILABLE") {
+    return sendError(res, 409, "No sender available for the block notice; skipped.");
+  }
+
   return respondToSend(res, result);
 };
 
