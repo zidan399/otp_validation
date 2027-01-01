@@ -15,7 +15,8 @@ const { logger, maskPhone } = require("../helpers/logger");
  */
 exports.sendOtpTemplate = async (phone, code, lang) => {
   const { graphVersion, phoneNumberId, accessToken, templateName, templateLangs, defaultLang } = config.meta;
-  const language = templateLangs.includes(lang) ? lang : defaultLang;
+  // Meta names some translations by region ("en_US"); the apps send "en".
+  const language = templateLangs.find((l) => l === lang || l.split("_")[0] === lang) || defaultLang;
 
   try {
     const response = await axios.post(

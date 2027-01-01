@@ -62,6 +62,19 @@ test("a language without an approved translation uses the default", async () => 
   assert.equal(calls[0].body.template.language.code, "ar");
 });
 
+test("'en' picks a region-named translation like en_US", async () => {
+  const config = require("../src/config");
+  const saved = config.meta.templateLangs;
+  config.meta.templateLangs = ["ar", "en_US"];
+  try {
+    calls.length = 0;
+    await sendOtpTemplate("201000000000", "1", "en");
+    assert.equal(calls[0].body.template.language.code, "en_US");
+  } finally {
+    config.meta.templateLangs = saved;
+  }
+});
+
 test("Meta error codes map to the service's error names", () => {
   assert.equal(classifyMetaError(metaError(131026)), "NOT_ON_WHATSAPP");
   assert.equal(classifyMetaError(metaError(190)), "META_AUTH");
